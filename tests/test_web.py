@@ -62,7 +62,7 @@ def test_up_accepts_boolean_strings_but_rejects_junk(client):
     assert client.post("/api/link", json={"link": "A", "up": "maybe"}).status_code == 400
 
 
-def test_release_inflight_requires_down_link(client):
+def test_release_inflight_needs_pending_copies(client):
     start(client, b"x" * 300, cap=2, piece_size="100")
     client.post("/api/dispatch", json={"link": "A", "seq": 0})
     assert client.post("/api/release_inflight", json={"link": "A"}).status_code == 409
@@ -125,6 +125,54 @@ def test_full_drill_over_api(client):
     assert dl.status_code == 200
     assert dl.data == payload
     assert hashlib.sha256(dl.data).hexdigest() == snap["session"]["sha256"]
+
+
+def test_reconnect_retransmit_and_late_release_over_api(client):
+    payload = bytes(range(256)) * 4  # 1024 bytes, 8 pieces
+    start(client, payload, cap=4, piece_size="128")
+    for seq in range(6):
+        assert client.post("/api/dispatch", json={"link": "A", "seq": seq}).status_code == 200
+    assert client.post("/api/arrive", json={"link": "A", "seq": 0}).status_code == 200
+
+    client.post("/api/link", json={"link": "A", "up": False})
+    snap = client.get("/api/state").get_json()["state"]
+    assert snap["ack"]["links"]["A"]["late_count"] == 5
+    assert snap["ack"]["links"]["A"]["inflight_count"] == 0
+
+    client.post("/api/link", json={"link": "A", "up": True})
+    snap = client.get("/api/state").get_json()["state"]
+    assert snap["ack"]["links"]["A"]["late_count"] == 5
+
+    # Ordinary arrival must not touch the old copies.
+    assert client.post("/api/arrive", json={"link": "A"}).status_code == 409
+    snap = client.get("/api/state").get_json()["state"]
+    assert snap["ack"]["links"]["A"]["late_count"] == 5
+
+    # Retransmit covers every unacknowledged piece despite the old copies.
+    assert client.post("/api/retransmit", json={"link": "both"}).status_code == 200
+    snap = client.get("/api/state").get_json()["state"]
+    live = set(snap["ack"]["links"]["A"]["inflight_seqs"]) | set(
+        snap["ack"]["links"]["B"]["inflight_seqs"]
+    )
+    assert live == set(range(1, 8))
+
+    for lid in ("A", "B"):
+        while True:
+            link = client.get("/api/state").get_json()["state"]["ack"]["links"][lid]
+            if not link["inflight_count"]:
+                break
+            assert client.post("/api/arrive", json={"link": lid}).status_code == 200
+    snap = client.get("/api/state").get_json()["state"]
+    assert snap["session"]["complete"] is True
+    assert snap["ack"]["links"]["A"]["late_count"] == 5
+
+    # Late release still available after reconnect, and only old copies go.
+    assert client.post("/api/release_inflight", json={"link": "A"}).status_code == 200
+    snap = client.get("/api/state").get_json()["state"]
+    assert snap["ack"]["links"]["A"]["late_count"] == 0
+    assert snap["receiver"]["duplicates_ignored"] == 5
+    assert snap["ack"]["data_ack_bytes"] == len(payload)
+    assert client.get("/download").data == payload
 
 
 def test_download_blocked_until_complete(client):

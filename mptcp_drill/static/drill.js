@@ -161,25 +161,29 @@
       const inflightText = info.inflight_count
         ? info.inflight_seqs.map((n) => `#${n}`).join(" ")
         : "空";
+      const lateHint = info.late_count
+        ? `待放行旧副本 ${info.late_count} 片${info.up ? "" : "（断链前入队）"}`
+        : "无待放行旧副本";
       card.innerHTML = `
         <div class="link-head">
           <span class="link-name">链路 ${lid}</span>
           <span class="pill ${info.up ? "good" : "bad"}">${info.up ? "在线" : "断开"}</span>
         </div>
         <dl class="link-stats">
-          <div><dt>在途</dt><dd>${info.inflight_count} 片</dd></div>
+          <div><dt>正常在途</dt><dd>${info.inflight_count} 片</dd></div>
+          <div><dt>待放行</dt><dd class="${info.late_count ? "late-count" : ""}">${info.late_count} 片</dd></div>
           <div><dt>到达</dt><dd>${info.delivered} 次</dd></div>
-          <div><dt>最高片号</dt><dd>${info.highest_seq === null ? "—" : "#" + info.highest_seq}</dd></div>
           <div><dt>重复到达</dt><dd>${info.duplicate_arrivals}</dd></div>
         </dl>
-        <p class="inflight-list" title="在途片段">在途：${inflightText}</p>
+        <p class="inflight-list" title="正常在途片段">在途：${inflightText}</p>
+        <p class="late-list ${info.late_count ? "has-late" : ""}" title="断链时留下的旧副本">${lateHint}</p>
         <div class="link-buttons">
           <button type="button" class="ghost" data-link="${lid}" data-op="dispatch">投递一片</button>
           <button type="button" class="ghost" data-link="${lid}" data-op="arrive">到达一片</button>
           <button type="button" class="ghost" data-link="${lid}" data-op="arrive-all">全部到达</button>
           <button type="button" class="ghost" data-link="${lid}" data-op="retransmit">补送未确认</button>
           <button type="button" class="ghost ${info.up ? "danger-ghost" : ""}" data-link="${lid}" data-op="toggle">${info.up ? "断开" : "恢复"}</button>
-          ${info.up ? "" : `<button type="button" class="ghost warn-ghost" data-link="${lid}" data-op="release">迟到放行在途</button>`}
+          ${info.late_count ? `<button type="button" class="ghost warn-ghost" data-link="${lid}" data-op="release">迟到放行</button>` : ""}
         </div>`;
       grid.appendChild(card);
     });
@@ -213,6 +217,7 @@
       acked: "数据级已确认",
       cached: "乱序缓存",
       inflight: "在途",
+      late: "待放行旧副本",
       sent: "已发送未确认",
       rejected: "被缓存上限拒绝",
       unsent: "未发送",
@@ -302,10 +307,11 @@
     }
     if (op === "retransmit") {
       return action(() => post("/api/retransmit", { link }), "链路 " + link + " 已补送");
-    }    if (op === "release") {
+    }
+    if (op === "release") {
       return action(
         () => post("/api/release_inflight", { link }),
-        "已放行断链前的在途片段（迟到到达）"
+        "已放行最早的旧副本批次（按原投递顺序迟到到达）"
       );
     }
     if (op === "toggle") {

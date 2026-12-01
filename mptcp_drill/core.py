@@ -61,6 +61,7 @@ class Piece:
     subflow_acks: int = 0
     ack_links: Dict[str, int] = field(default_factory=lambda: {"A": 0, "B": 0})
     last_link: Optional[str] = None
+    late_copies: int = 0
 
 
 @dataclass
@@ -68,13 +69,25 @@ class Attempt:
     seq: int
     link: str
     number: int
+    epoch: int = 0
 
 
 @dataclass
 class LinkState:
     link_id: str
     up: bool = True
+    # Fragments queued during the current online period.  Only these count as
+    # "normal in-flight" for dispatch / retransmit / arrive.
     inflight: Deque[Attempt] = field(default_factory=deque)
+    # Copies that were still queued when the link was cut.  They survive every
+    # later cut/restore cycle and are only drained by an explicit late release.
+    # Entries are kept in send order; consecutive entries tagged with the same
+    # ``epoch`` form one cut's batch.
+    late: Deque[Attempt] = field(default_factory=deque)
+    # seq -> number of copies in ``late``; keeps piece-state lookups O(1) so
+    # ordinary operations do not scan the (potentially large) late queue.
+    late_counts: Dict[int, int] = field(default_factory=dict)
+    epoch: int = 0
     delivered: int = 0
     highest_seq: Optional[int] = None
     duplicate_arrivals: int = 0
@@ -180,6 +193,24 @@ class DrillSession:
     def _inflight_seqs(self, link: str) -> List[int]:
         return [a.seq for a in self.links[link].inflight]
 
+    def _late_has(self, link: str, seq: int) -> bool:
+        return self.links[link].late_counts.get(seq, 0) > 0
+
+    def _late_push(self, link: str, attempt: Attempt) -> None:
+        st = self.links[link]
+        st.late.append(attempt)
+        st.late_counts[attempt.seq] = st.late_counts.get(attempt.seq, 0) + 1
+
+    def _late_pop(self, link: str) -> Attempt:
+        st = self.links[link]
+        attempt = st.late.popleft()
+        left = st.late_counts.get(attempt.seq, 0) - 1
+        if left > 0:
+            st.late_counts[attempt.seq] = left
+        else:
+            st.late_counts.pop(attempt.seq, None)
+        return attempt
+
     # ------------------------------------------------------------- sender ops
     def dispatch(self, link: str, seq: Optional[int] = None) -> dict:
         """Place a fragment on a link's in-flight queue (sender side)."""
@@ -207,7 +238,9 @@ class DrillSession:
 
             piece.sends += 1
             piece.last_link = link
-            st.inflight.append(Attempt(seq=piece.seq, link=link, number=piece.sends))
+            st.inflight.append(
+                Attempt(seq=piece.seq, link=link, number=piece.sends, epoch=st.epoch)
+            )
             self._log(
                 "dispatch",
                 f"发送端：片段 #{piece.seq} → 链路 {link}（第 {piece.sends} 次发送，在途）",
@@ -225,11 +258,27 @@ class DrillSession:
                 return self.snapshot()
             st.up = up
             if up:
-                self._log("link", f"链路 {link} 恢复在线", link, level="good")
-            else:
+                # A new online period: the normal in-flight queue starts empty.
+                # Copies left over from earlier periods stay in ``late``.
+                st.epoch += 1
                 self._log(
                     "link",
-                    f"链路 {link} 断开，停止新发送；在途 {len(st.inflight)} 片可稍后放行（迟到到达）",
+                    f"链路 {link} 恢复在线；待放行旧副本 {len(st.late)} 片仍保留，"
+                    f"可随时“迟到放行”",
+                    link,
+                    level="good",
+                )
+            else:
+                # Freeze the current online-period queue as old copies.  Every
+                # cut leaves an independent, ordered batch behind; ordinary
+                # sending never scans them again.
+                moved = len(st.inflight)
+                while st.inflight:
+                    self._late_push(link, st.inflight.popleft())
+                self._log(
+                    "link",
+                    f"链路 {link} 断开，停止新发送；本次在途 {moved} 片转入待放行，"
+                    f"累计待放行 {len(st.late)} 片",
                     link,
                     level="warn",
                 )
@@ -259,13 +308,20 @@ class DrillSession:
                 if piece.end <= self.data_ack:
                     continue
                 if any(piece.seq in inflight[lid] for lid in targets):
-                    # Already on the wire somewhere among the target links.
+                    # Already queued during the current online period.  Old
+                    # copies waiting in ``late`` never block a retransmit: they
+                    # were sent before the cut and are released separately.
                     continue
                 target = targets[count % len(targets)]
                 piece.sends += 1
                 piece.last_link = target
                 self.links[target].inflight.append(
-                    Attempt(seq=piece.seq, link=target, number=piece.sends)
+                    Attempt(
+                        seq=piece.seq,
+                        link=target,
+                        number=piece.sends,
+                        epoch=self.links[target].epoch,
+                    )
                 )
                 inflight[target].add(piece.seq)
                 count += 1
@@ -289,7 +345,13 @@ class DrillSession:
         allow_down: bool = False,
         log: bool = True,
     ) -> dict:
-        """Deliver one in-flight fragment from a link to the receiver."""
+        """Deliver one in-flight fragment from a link to the receiver.
+
+        Ordinary delivery (``allow_down=False``) only consumes copies queued
+        during the current online period.  ``allow_down=True`` is the late
+        path: it takes a copy from the back-log of the *earliest* preceding
+        cut, preserving that batch's original send order.
+        """
         with self._lock:
             st = self._check_link(link)
             if not st.up and not allow_down:
@@ -302,20 +364,52 @@ class DrillSession:
                     want = int(seq)
                 except (TypeError, ValueError):
                     raise DrillError("片号必须是整数", 400) from None
-            idx = None
-            for i, attempt in enumerate(st.inflight):
-                if want is None or attempt.seq == want:
-                    idx = i
-                    break
-            if idx is None:
-                if seq is None:
-                    raise DrillError(f"链路 {link} 没有在途片段")
-                raise DrillError(f"片段 #{seq} 不在链路 {link} 的在途队列中")
-            attempt = st.inflight[idx]
-            del st.inflight[idx]
+
+            late = bool(allow_down)
+            if late:
+                if not st.late:
+                    if seq is None:
+                        raise DrillError(f"链路 {link} 没有待放行的旧副本")
+                    raise DrillError(f"片段 #{seq} 不在链路 {link} 的待放行队列中")
+                if want is None:
+                    attempt = self._late_pop(link)
+                else:
+                    # Same semantics as the live queue: take the first old copy
+                    # with this seq; an older batch of the same piece may exist.
+                    match = None
+                    for i, old in enumerate(st.late):
+                        if old.seq == want:
+                            match = i
+                            break
+                    if match is None:
+                        raise DrillError(
+                            f"片段 #{seq} 不在链路 {link} 的待放行队列中"
+                        )
+                    if match == 0:
+                        attempt = self._late_pop(link)
+                    else:
+                        attempt = st.late[match]
+                        del st.late[match]
+                        left = st.late_counts.get(attempt.seq, 0) - 1
+                        if left > 0:
+                            st.late_counts[attempt.seq] = left
+                        else:
+                            st.late_counts.pop(attempt.seq, None)
+            else:
+                idx = None
+                for i, live in enumerate(st.inflight):
+                    if want is None or live.seq == want:
+                        idx = i
+                        break
+                if idx is None:
+                    if seq is None:
+                        raise DrillError(f"链路 {link} 没有在途片段")
+                    raise DrillError(f"片段 #{seq} 不在链路 {link} 的在途队列中")
+                attempt = st.inflight[idx]
+                del st.inflight[idx]
+
             piece = self.pieces[attempt.seq]
 
-            late = not st.up
             self.arrivals += 1
             st.delivered += 1
             st.bytes_delivered += len(piece.data)
@@ -324,6 +418,8 @@ class DrillSession:
             piece.subflow_acks += 1
             piece.ack_links[link] += 1
             piece.last_link = link
+            if late:
+                piece.late_copies += 1
 
             outcome = self._receive(piece)
             if outcome == "duplicate":
@@ -381,19 +477,32 @@ class DrillSession:
             )
 
     def release_inflight(self, link: str) -> dict:
-        """Force every in-flight fragment of a cut link to arrive late."""
+        """Release the oldest pending batch of old copies on a cut link.
+
+        A link may be cut and restored repeatedly; each cut snapshots its
+        in-flight queue as one ordered batch into ``late``.  The release drains
+        the earliest batch in its original send order, regardless of whether
+        the link is currently up, and never touches copies queued after the
+        latest restore.  Every release consumes at most one batch, so copies
+        from different cuts stay independently observable.
+        """
         with self._lock:
             st = self._check_link(link)
-            if st.up:
-                raise DrillError(
-                    f"链路 {link} 仍在线；请先断开再放行在途片段（在线片段请直接“到达”）"
-                )
-            count = len(st.inflight)
-            if count == 0:
-                raise DrillError(f"链路 {link} 没有在途片段")
+            if not st.late:
+                raise DrillError(f"链路 {link} 没有待放行的旧副本")
+            # Find the end of the oldest batch.  Batches are contiguous in the
+            # deque; a batch boundary is where the attempt's epoch differs
+            # from the one we started with.
+            first_epoch = st.late[0].epoch
+            count = 0
+            for old in st.late:
+                if old.epoch != first_epoch:
+                    break
+                count += 1
             self._log(
                 "release",
-                f"放行链路 {link} 的在途片段 {count} 片（按在途顺序迟到到达）",
+                f"放行链路 {link} 的旧副本 {count} 片（按原投递顺序迟到到达；"
+                f"其余待放行 {len(st.late) - count} 片保留）",
                 link,
                 level="warn",
             )
@@ -404,9 +513,14 @@ class DrillSession:
     def arrive_all(self, link: str, allow_down: bool = False) -> dict:
         with self._lock:
             st = self._check_link(link)
-            count = len(st.inflight)
+            if allow_down:
+                count = len(st.late)
+            else:
+                count = len(st.inflight)
             if count == 0:
-                raise DrillError(f"链路 {link} 没有在途片段")
+                raise DrillError(
+                    f"链路 {link} 没有{'待放行旧副本' if allow_down else '在途片段'}"
+                )
             if not st.up and not allow_down:
                 raise DrillError(f"链路 {link} 已断开，请使用“迟到放行”")
             for _ in range(count):
@@ -436,6 +550,8 @@ class DrillSession:
             a.seq == piece.seq for a in self.links["B"].inflight
         ):
             return "inflight"
+        if any(self._late_has(lid, piece.seq) for lid in LINK_IDS):
+            return "late"
         if piece.sends == 0:
             return "unsent"
         if piece.subflow_acks > 0:
@@ -448,6 +564,8 @@ class DrillSession:
             subflow_acked_retained = [p for p in retained if p.subflow_acks > 0]
             unsent = [p for p in self.pieces if p.sends == 0]
             inflight_total = sum(len(st.inflight) for st in self.links.values())
+            # O(number of link states), not O(size of the late backlog).
+            late_total = sum(len(st.late) for st in self.links.values())
             pieces = []
             for p in self.pieces:
                 pieces.append(
@@ -460,6 +578,7 @@ class DrillSession:
                         "subflow_acks": p.subflow_acks,
                         "ack_links": dict(p.ack_links),
                         "last_link": p.last_link,
+                        "late_copies": p.late_copies,
                         "state": self._piece_state(p),
                     }
                 )
@@ -467,8 +586,10 @@ class DrillSession:
             for lid, st in self.links.items():
                 link_reports[lid] = {
                     "up": st.up,
+                    "epoch": st.epoch,
                     "inflight_seqs": [a.seq for a in st.inflight],
                     "inflight_count": len(st.inflight),
+                    "late_count": len(st.late),
                     "delivered": st.delivered,
                     "bytes_delivered": st.bytes_delivered,
                     "highest_seq": st.highest_seq,
@@ -515,6 +636,7 @@ class DrillSession:
                     "unsent_count": len(unsent),
                     "unsent_seqs": [p.seq for p in unsent],
                     "inflight_total": inflight_total,
+                    "late_total": late_total,
                 },
                 "pieces": pieces,
                 "events": list(self.events)[:120],

@@ -120,7 +120,10 @@ def test_disconnect_retransmits_only_unacknowledged_fragments():
     s.set_link("A", False)
     snap = s.snapshot()
     assert snap["ack"]["links"]["A"]["up"] is False
-    assert snap["ack"]["links"]["A"]["inflight_count"] == 2
+    # Cut freezes #2/#3 as pending old copies; the live queue starts empty on
+    # restore and ordinary operations do not see the old copies.
+    assert snap["ack"]["links"]["A"]["inflight_count"] == 0
+    assert snap["ack"]["links"]["A"]["late_count"] == 2
     assert snap["ack"]["data_ack_pieces"] == 2
 
     with pytest.raises(DrillError):
@@ -235,7 +238,8 @@ def test_full_cache_plus_disconnect_self_test_scenario():
         s.dispatch("A", seq)
     s.set_link("A", False)
     snap = s.snapshot()
-    assert snap["ack"]["links"]["A"]["inflight_count"] == total - 4
+    assert snap["ack"]["links"]["A"]["inflight_count"] == 0
+    assert snap["ack"]["links"]["A"]["late_count"] == total - 4
 
     # 5) The remaining path re-sends only what DATA_ACK does not cover.
     s.retransmit("B")
@@ -347,14 +351,217 @@ def test_retransmit_both_skips_down_link():
         s.retransmit("both")
 
 
-def test_release_inflight_requires_cut_link():
+def test_release_inflight_requires_pending_old_copies():
     s = make_session(b"o" * 300, piece_size=100)
     s.dispatch("A", 0)
-    with pytest.raises(DrillError, match="仍在线"):
+    with pytest.raises(DrillError, match="没有待放行"):
         s.release_inflight("A")
     s.set_link("A", False)
     snap = s.release_inflight("A")
     assert snap["ack"]["data_ack_bytes"] == 100
+
+
+def test_restored_link_does_not_let_old_copies_block_retransmit():
+    """Old copies from before a cut must not shadow same-piece retransmits."""
+    payload = b"k" * 1000
+    s = make_session(payload, cap=8, piece_size=100)  # 10 pieces
+    for seq in range(5):
+        s.dispatch("A", seq)
+    s.arrive("A", 0)
+    s.set_link("A", False)
+    s.set_link("A", True)
+
+    # Every unacknowledged piece must be schedulable again, including 1..4
+    # whose old copies wait on A for a late release.
+    s.retransmit("both")
+    snap = s.snapshot()
+    live = set(snap["ack"]["links"]["A"]["inflight_seqs"]) | set(
+        snap["ack"]["links"]["B"]["inflight_seqs"]
+    )
+    assert live == set(range(1, 10))
+    assert snap["ack"]["links"]["A"]["late_count"] == 4
+
+    for lid in ("A", "B"):
+        while s.snapshot()["ack"]["links"][lid]["inflight_count"]:
+            s.arrive(lid)
+    assert s.complete
+    assert s.download_bytes() == payload
+
+
+def test_old_copy_arriving_first_does_not_count_as_normal_arrival():
+    payload = b"l" * 700
+    s = make_session(payload, cap=8, piece_size=100)  # 7 pieces
+    for seq in (0, 1, 2):
+        s.dispatch("A", seq)
+    s.arrive("A", 0)
+    s.set_link("A", False)
+    s.set_link("A", True)
+
+    # Ordinary "arrive a piece" must not consume the old copies.
+    with pytest.raises(DrillError, match="没有在途片段"):
+        s.arrive("A")
+    assert s.snapshot()["ack"]["links"]["A"]["late_count"] == 2
+
+    s.release_inflight("A")  # old #1 and #2 arrive first
+    snap = s.snapshot()
+    assert snap["ack"]["data_ack_pieces"] == 3
+    assert snap["ack"]["links"]["A"]["late_count"] == 0
+    # They still count as subflow ACKs for the link and advanced the data ACK
+    # because they happened to fill the contiguous prefix.
+    assert s.pieces[1].ack_links["A"] == 1
+    assert s.pieces[2].ack_links["A"] == 1
+
+    # Retransmits now only cover the pieces the data ACK still does not cover.
+    s.retransmit("B")
+    assert s.snapshot()["ack"]["links"]["B"]["inflight_seqs"] == [3, 4, 5, 6]
+    for seq in (3, 4, 5, 6):
+        s.arrive("B", seq)
+    snap = s.snapshot()
+    assert snap["receiver"]["duplicates_ignored"] == 0
+    assert snap["ack"]["data_ack_bytes"] == len(payload)
+    assert b"".join(s.chunks) == payload
+
+
+def test_new_copy_delivered_before_old_copy_is_deduplicated_after_release():
+    payload = b"d" * 600
+    s = make_session(payload, cap=8, piece_size=100)  # 6 pieces
+    for seq in range(4):
+        s.dispatch("A", seq)
+    s.arrive("A", 0)
+    s.set_link("A", False)
+    s.set_link("A", True)
+    s.retransmit("B")
+    for seq in (1, 2, 3):
+        s.arrive("B", seq)
+    assert s.snapshot()["ack"]["data_ack_pieces"] == 4
+    result = b"".join(s.chunks)
+    assert result == payload[:400]
+
+    s.release_inflight("A")
+    snap = s.snapshot()
+    assert snap["ack"]["data_ack_pieces"] == 4, "late duplicates must not advance"
+    assert snap["receiver"]["duplicates_ignored"] == 3
+    assert b"".join(s.chunks) == result, "same fragment assembled only once"
+    assert s.pieces[1].late_copies == 1
+    assert s.pieces[1].subflow_acks == 2  # B's delivery plus A's late copy
+    assert s.pieces[1].ack_links == {"A": 1, "B": 1}
+
+    for seq in (4, 5):
+        s.arrive("B", seq)  # #4/#5 were already queued by the retransmit
+    assert s.download_bytes() == payload
+
+
+def test_repeated_cuts_keep_every_copy_and_release_each_batch_in_order():
+    payload = b"p" * 400
+    s = make_session(payload, cap=8, piece_size=100)  # 4 pieces
+    for _ in range(3):
+        s.dispatch("A", 0)
+        s.set_link("A", False)
+        s.set_link("A", True)
+    snap = s.snapshot()
+    assert s.pieces[0].sends == 3
+    assert snap["ack"]["links"]["A"]["late_count"] == 3
+    assert snap["ack"]["links"]["A"]["inflight_count"] == 0
+
+    # Each release delivers exactly one previously cut batch, in send order.
+    for expected_late in (2, 1):
+        s.release_inflight("A")
+        assert s.snapshot()["ack"]["links"]["A"]["late_count"] == expected_late
+        assert s.snapshot()["receiver"]["arrivals"] == 3 - expected_late
+    s.release_inflight("A")
+    snap = s.snapshot()
+    assert snap["ack"]["links"]["A"]["late_count"] == 0
+    assert snap["receiver"]["arrivals"] == 3
+    assert snap["ack"]["data_ack_pieces"] == 1
+    assert s.pieces[0].late_copies == 3
+
+
+def test_release_after_restore_and_ordinary_traffic_stay_independent():
+    payload = b"g" * 1000
+    s = make_session(payload, cap=8, piece_size=100)  # 10 pieces
+    for seq in range(4):
+        s.dispatch("A", seq)
+    s.set_link("A", False)
+    s.set_link("A", True)
+
+    # New traffic on the restored link is normal in-flight.
+    s.dispatch("A", 4)
+    s.dispatch("A", 5)
+    snap = s.snapshot()
+    assert snap["ack"]["links"]["A"]["inflight_seqs"] == [4, 5]
+    assert snap["ack"]["links"]["A"]["late_count"] == 4
+    assert snap["sender"]["late_total"] == 4
+
+    # The piece-state view distinguishes them.
+    assert snap["pieces"][0]["state"] == "late"
+    assert snap["pieces"][4]["state"] == "inflight"
+
+    # Late release only takes the old copies, ordered, and leaves new traffic.
+    s.release_inflight("A")
+    snap = s.snapshot()
+    assert snap["ack"]["links"]["A"]["late_count"] == 0
+    assert snap["ack"]["links"]["A"]["inflight_seqs"] == [4, 5]
+    assert snap["ack"]["data_ack_pieces"] == 4
+
+    s.arrive("A")  # ordinary arrival takes #4, not an old copy
+    snap = s.snapshot()
+    assert snap["ack"]["data_ack_pieces"] == 5
+    assert snap["ack"]["links"]["A"]["inflight_seqs"] == [5]
+
+
+def test_ordinary_ops_do_not_scale_with_late_backlog():
+    """Disconnect, restore and ordinary send/receive never walk old copies."""
+    from collections import deque
+
+    class NoIterateDeque(deque):
+        """O(1) operations are fine; scanning the backlog is not."""
+
+        def __iter__(self):
+            raise AssertionError("ordinary operation scanned the late backlog")
+
+        def __getitem__(self, index):
+            if index == 0:
+                return super().__getitem__(index)
+            raise AssertionError("ordinary operation indexed the late backlog")
+
+        def __reversed__(self):
+            raise AssertionError("ordinary operation scanned the late backlog")
+
+    payload = b"h" * 5000
+    s = make_session(payload, cap=8, piece_size=100)  # 50 pieces
+    for seq in range(4):
+        s.dispatch("A", seq)
+    s.set_link("A", False)
+    for _ in range(300):
+        s.set_link("A", True)
+        s.set_link("A", False)
+    st = s.links["A"]
+    assert len(st.late) == 4
+    guarded = NoIterateDeque(st.late)
+    st.late = guarded
+
+    # Restore, send two new copies, receive one, then cut again.  The second
+    # cut must freeze only the still-in-flight new copy (#5), leaving the four
+    # older copies untouched.
+    s.set_link("A", True)
+    s.dispatch("A", 4)
+    s.dispatch("A", 5)
+    s.arrive("A", 4)
+    s.set_link("A", False)
+    snap = s.snapshot()
+    assert snap["ack"]["links"]["A"]["late_count"] == 5
+    assert snap["sender"]["late_total"] == 5
+    # State lookup goes through late_counts rather than scanning the backlog.
+    assert snap["pieces"][0]["state"] == "late"
+    assert snap["pieces"][5]["state"] == "late"
+    assert snap["pieces"][6]["state"] == "unsent"
+
+    # Ordinary operations still work with the guarded backlog in place.
+    s.set_link("A", True)
+    s.dispatch("A", 6)
+    s.retransmit("B")
+    s.arrive("B", 6)
+    assert s.snapshot()["ack"]["links"]["A"]["late_count"] == 5
 
 
 def test_piece_count_limit():

@@ -219,10 +219,19 @@ button.warn-ghost { border-color: #6b5525; color: #ffd88a; }
 .inflight-list {
   font-size: 0.74rem;
   color: var(--muted);
-  margin: 0.45rem 0 0.6rem;
+  margin: 0.45rem 0 0;
   min-height: 1.05rem;
   overflow-wrap: anywhere;
 }
+.late-list {
+  font-size: 0.74rem;
+  color: #7d879c;
+  margin: 0.15rem 0 0.6rem;
+  min-height: 1.05rem;
+  overflow-wrap: anywhere;
+}
+.late-list.has-late { color: #f0c987; }
+.late-count { color: #f0c987; }
 .link-buttons { display: flex; flex-wrap: wrap; gap: 0.4rem; }
 .link-buttons button { padding: 0.38rem 0.55rem; font-size: 0.78rem; }
 
@@ -261,6 +270,7 @@ button.warn-ghost { border-color: #6b5525; color: #ffd88a; }
 .state-acked { background: #14351f; border-color: #2c5a3a; color: #9fe7bb; }
 .state-cached { background: #2a1c47; border-color: #4b3285; color: #d5c2ff; }
 .state-inflight { background: #0f2f3a; border-color: #1f5d70; color: #a5e6f5; }
+.state-late { background: #3a2a12; border-color: #7a5a22; color: #f5d9a5; }
 .state-sent { background: #33270f; border-color: #6a5120; color: #f0d59a; }
 .state-rejected { background: #3b1c12; border-color: #6b3223; color: #ffb59b; }
 .state-unsent { background: #0e1420; border-color: var(--line); color: #6f7c93; }
@@ -296,6 +306,7 @@ td.empty { color: var(--muted); text-align: center; padding: 0.9rem; }
 .state-chip.state-acked { background: #14351f; color: #9fe7bb; }
 .state-chip.state-cached { background: #2a1c47; color: #d5c2ff; }
 .state-chip.state-inflight { background: #0f2f3a; color: #a5e6f5; }
+.state-chip.state-late { background: #3a2a12; color: #f5d9a5; }
 .state-chip.state-sent { background: #33270f; color: #f0d59a; }
 .state-chip.state-rejected { background: #3b1c12; color: #ffb59b; }
 

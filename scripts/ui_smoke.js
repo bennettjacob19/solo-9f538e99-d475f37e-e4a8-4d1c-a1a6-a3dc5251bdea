@@ -92,17 +92,63 @@ async function main() {
     "DATA ACK drains cached fragments: " + text("#metric-data-ack-sub"));
   assert(/0 \/ 2 片/.test(text("#metric-cache")), "cache drained after gap filled");
 
+  // Queue three more fragments on A (they are in order, so ordinary
+  // "arrive" is not needed before the cut).
+  for (const seq of [3, 4, 5]) {
+    await dispatchSeq("A", seq);
+  }
+  assert(/在途：#3 #4 #5/.test(doc.querySelector(".link-card").textContent),
+    "three fragments in A's normal in-flight queue");
+
   await click('button[data-action="cut-a"]');
   assert(/断开/.test(doc.querySelector(".link-card.down .link-head").textContent),
     "link A card marked down");
+  const downCard = doc.querySelector(".link-card.down");
+  assert(/正常在途/.test(downCard.textContent) && /待放行/.test(downCard.textContent),
+    "link card separates normal in-flight from pending old copies");
+  assert(/待放行旧副本 3 片/.test(downCard.textContent),
+    "cut moved 3 fragments to pending old copies: " + downCard.textContent.trim());
 
-  await click('button[data-action="retransmit-both"]');
-  await click('button[data-action="arrive-all-up"]');
-  await new Promise((r) => setTimeout(r, 300));
+  // Restore A: old copies must remain, but normal in-flight must be empty.
+  await click('button[data-link="A"][data-op="toggle"]');
+  const upCard = doc.querySelector(".link-card.up .link-head")
+    ? doc.querySelector(".link-card.up")
+    : null;
+  const restored = [...doc.querySelectorAll(".link-card")]
+    .find((c) => c.querySelector(".link-name").textContent.includes("A"));
+  assert(/在线/.test(restored.textContent), "link A restored");
+  assert(/待放行旧副本 3 片/.test(restored.textContent),
+    "old copies survive restore");
+  assert(/在途：空/.test(restored.textContent), "restored link has no normal in-flight");
+  assert(restored.querySelector('button[data-op="release"]'),
+    "late release remains available after restore");
+
+  // Converge with ordinary retransmit/arrive until the file is complete.
+  for (let i = 0; i < 40; i += 1) {
+    const before = await (await fetch(BASE + "/api/state")).json();
+    if (before.state.session.complete) break;
+    await click('button[data-action="retransmit-both"]').catch(() => {});
+    await click('button[data-action="arrive-all-up"]').catch(() => {});
+    await new Promise((r) => setTimeout(r, 120));
+  }
+  let state = await (await fetch(BASE + "/api/state")).json();
+  assert(state.state.session.complete, "file completed through ordinary arrivals");
+  assert(state.state.ack.links.A.late_count === 3,
+    "ordinary traffic never consumed the 3 old copies");
   assert(text("#metric-complete").includes("已拼出"), "file complete shown in UI");
   assert(!$("#download-link").classList.contains("disabled"), "download link enabled");
 
-  const state = await (await fetch(BASE + "/api/state")).json();
+  const ackBeforeRelease = state.state.ack.data_ack_bytes;
+  const dupBeforeRelease = state.state.receiver.duplicates_ignored;
+  await click('button[data-link="A"][data-op="release"]');
+  state = await (await fetch(BASE + "/api/state")).json();
+  assert(state.state.ack.links.A.late_count === 0, "late release drained old copies");
+  assert(state.state.ack.data_ack_bytes === ackBeforeRelease,
+    "late copies do not advance DATA ACK");
+  assert(state.state.receiver.duplicates_ignored > dupBeforeRelease,
+    "late copies are deduplicated");
+  assert(state.state.session.complete, "file stays complete after late release");
+
   assert(state.ok && state.state.ack.data_ack_bytes === payload.length,
     "DATA ACK covers whole file");
   const dl = await fetch(BASE + "/download");

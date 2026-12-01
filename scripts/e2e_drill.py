@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""End-to-end drill against a running server: full cache, cut a link, finish.
+"""End-to-end drill against a running server.
+
+Covers the full-cache scenario and the reconnection scenario: a cut leaves old
+copies behind, the link is restored, retransmit/receive only sees copies queued
+during the new online period, and late release afterwards delivers only the old
+copies without double-assembling anything.
 
 Usage: python3 scripts/e2e_drill.py [base_url]
 """
@@ -9,6 +14,7 @@ import io
 import json
 import os
 import sys
+import urllib.error
 import urllib.request
 
 BASE = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("BASE_URL", "http://127.0.0.1:8000")
@@ -94,25 +100,67 @@ for seq in remaining:
     post("/api/dispatch", {"link": "A", "seq": seq})
 post("/api/link", {"link": "A", "up": False})
 state = json.loads(get("/api/state"))["state"]
-check("断链后在途片段保留", state["ack"]["links"]["A"]["inflight_count"] == len(remaining))
+check("断链后旧副本保留", state["ack"]["links"]["A"]["late_count"] == len(remaining),
+      f"待放行 {state['ack']['links']['A']['late_count']} 片")
+check("断链后正常在途清零", state["ack"]["links"]["A"]["inflight_count"] == 0)
 check("发送端保留未确认片段", state["sender"]["retained_count"] == len(remaining),
       f"保留 {state['sender']['retained_seqs'][:3]}…")
 
-# 5. 用 B 补送并全部到达
-post("/api/retransmit", {"link": "B"})
-for seq in remaining:
-    post("/api/arrive", {"link": "B", "seq": seq})
+# 5. 恢复 A：旧副本仍在，但正常收发不碰它们
+post("/api/link", {"link": "A", "up": True})
 state = json.loads(get("/api/state"))["state"]
-check("B 路补送后完成", state["session"]["complete"] is True)
-check("发送端全部释放", state["sender"]["retained_count"] == 0)
+check("恢复后旧副本仍保留", state["ack"]["links"]["A"]["late_count"] == len(remaining))
+check("恢复后正常在途为空", state["ack"]["links"]["A"]["inflight_count"] == 0)
 
-# 6. 迟到副本不重复交付
-before_ack = state["ack"]["data_ack_bytes"]
+# 5a. 恢复后普通“到达”不得消费旧副本
+try:
+    post("/api/arrive", {"link": "A"})
+    raise SystemExit("普通到达错误地消费了旧副本")
+except urllib.error.HTTPError as exc:
+    check("普通到达不取旧副本", exc.code == 409, f"HTTP {exc.code}")
+state = json.loads(get("/api/state"))["state"]
+check("普通到达后旧副本仍在", state["ack"]["links"]["A"]["late_count"] == len(remaining))
+
+# 5b. 恢复后补送：旧副本不得挡住同片重发
+post("/api/retransmit", {"link": "both"})
+state = json.loads(get("/api/state"))["state"]
+live = set(state["ack"]["links"]["A"]["inflight_seqs"]) | set(
+    state["ack"]["links"]["B"]["inflight_seqs"]
+)
+check("恢复后补送覆盖全部未确认片", live == set(remaining),
+      f"在途 {sorted(live)[:3]}… 共 {len(live)} 片")
+check("补送不消耗旧副本", state["ack"]["links"]["A"]["late_count"] == len(remaining))
+
+# 5c. 用普通“到达”收新副本；乱序缓存上限会拒绝一部分乱序片，按需补送。
+#     旧副本全程不参与，也不被普通到达消费。
+for _ in range(len(remaining) * 2 + 4):
+    for lid in ("A", "B"):
+        while True:
+            link_state = json.loads(get("/api/state"))["state"]["ack"]["links"][lid]
+            if not link_state["inflight_count"]:
+                break
+            post("/api/arrive", {"link": lid})
+    state = json.loads(get("/api/state"))["state"]
+    if state["session"]["complete"]:
+        break
+    post("/api/retransmit", {"link": "both"})
+state = json.loads(get("/api/state"))["state"]
+check("新副本收完后完成", state["session"]["complete"] is True)
+check("发送端全部释放", state["sender"]["retained_count"] == 0)
+check("到达前旧副本未被普通到达消费", state["ack"]["links"]["A"]["late_count"] == len(remaining))
+arrivals_before_late = state["receiver"]["arrivals"]
+
+# 6. 恢复后仍可迟到放行：只取旧副本，按原投递顺序，不重复拼入
 post("/api/release_inflight", {"link": "A"})
 state = json.loads(get("/api/state"))["state"]
-check("迟到副本不推进数据级确认", state["ack"]["data_ack_bytes"] == before_ack)
-check("迟到副本被丢弃", state["receiver"]["duplicates_ignored"] == len(remaining),
-      f"丢弃 {state['receiver']['duplicates_ignored']}")
+check("恢复后可迟到放行", state["ack"]["links"]["A"]["late_count"] == 0)
+check("迟到放行计入子流确认",
+      state["receiver"]["arrivals"] == arrivals_before_late + len(remaining))
+check("迟到副本不推进数据级确认", state["ack"]["data_ack_bytes"] == len(PAYLOAD))
+check("迟到副本被丢弃",
+      state["receiver"]["duplicates_ignored"] >= len(remaining),
+      f"丢弃 {state['receiver']['duplicates_ignored']}（含补送重复）")
+check("同一片只拼入一次", len(state["pieces"]) == len(PAYLOAD) // PIECE)
 
 # 7. 下载与原文逐字节一致
 body = get("/download")
